@@ -18,6 +18,21 @@ pub struct DiscardedLine {
     pub end_position: FilePosition,
 }
 
+/// Cross-call state for an oversized line whose delimiter hasn't been seen yet.
+///
+/// `buf` cannot be relied on to carry this across calls: once a line is known to be
+/// oversized, `buf` stops growing (so we don't hold the whole line in memory), so its
+/// length no longer reflects how many bytes of the line have actually been consumed.
+/// Without persisting `accumulated_size`/`start_position` explicitly, a retry would
+/// under-count the line (the bytes consumed after `buf` froze but before this retry
+/// began are otherwise lost) and mis-derive the line's start offset from `buf.len()`.
+#[derive(Debug)]
+pub struct PendingOversizedLine {
+    start_position: FilePosition,
+    accumulated_size: usize,
+    sample: BytesMut,
+}
+
 pub struct ReadResult {
     pub successfully_read: Option<usize>,
     pub discarded_for_size_and_truncated: Vec<DiscardedLine>,
@@ -53,20 +68,32 @@ pub async fn read_until_with_max_size<'a, R: AsyncBufRead + ?Sized + Unpin>(
     buf: &'a mut BytesMut,
     max_size: usize,
     retain_cap: usize,
+    pending_oversized: &mut Option<PendingOversizedLine>,
 ) -> io::Result<ReadResult> {
     let mut total_read = 0;
-    let mut discarding = false;
     let delim_finder = Finder::new(delim);
     let delim_len = delim.len();
     let mut discarded_for_size_and_truncated: Vec<DiscardedLine> = Vec::new();
     let mut reader = Box::new(reader);
-    // Tracks line length (excluding delimiters). Continues counting even after
-    // `buf` stops growing when an oversized line is being discarded.
-    let mut line_bytes = buf.len();
-    // Start offset of the current line, accounting for any bytes carried over in `buf`.
-    let line_start_position = position.saturating_sub(line_bytes as u64);
-    // Index of the active oversized-line record whose size is still being tracked.
-    let mut pending_discard: Option<usize> = None;
+
+    // Resume a line already known to be oversized from a previous call, rather than
+    // re-deriving its size/start from `buf` (see `PendingOversizedLine`).
+    let mut discarding = pending_oversized.is_some();
+    let (mut line_bytes, line_start_position, mut sample) = match pending_oversized.take() {
+        Some(pending) => (
+            pending.accumulated_size,
+            pending.start_position,
+            Some(pending.sample),
+        ),
+        None => {
+            // Tracks line length (excluding delimiters). Continues counting even after
+            // `buf` stops growing when an oversized line is being discarded.
+            let line_bytes = buf.len();
+            // Start offset of the current line, accounting for any bytes carried over in `buf`.
+            let line_start_position = position.saturating_sub(line_bytes as u64);
+            (line_bytes, line_start_position, None)
+        }
+    };
     // Buffers potential multi-byte delimiters that straddle reader chunk boundaries.
     let mut partial_delim: BytesMut = BytesMut::with_capacity(delim_len);
 
@@ -97,9 +124,12 @@ pub async fn read_until_with_max_size<'a, R: AsyncBufRead + ?Sized + Unpin>(
                 partial_delim.clear();
 
                 if discarding {
-                    if let Some(idx) = pending_discard.take() {
-                        discarded_for_size_and_truncated[idx].end_position = *position;
-                    }
+                    discarded_for_size_and_truncated.push(DiscardedLine {
+                        original_size: line_bytes,
+                        sample: sample.take().unwrap_or_default(),
+                        start_position: line_start_position,
+                        end_position: *position,
+                    });
                     buf.clear();
                     return Ok(ReadResult {
                         successfully_read: None,
@@ -214,25 +244,10 @@ pub async fn read_until_with_max_size<'a, R: AsyncBufRead + ?Sized + Unpin>(
             // (`Drop`) or a truncated line (`Truncate`) without holding the whole oversized
             // line in memory. But track the true original size for accurate telemetry.
             let length_to_keep = min(retain_cap, buf.len());
-            let mut sample: BytesMut = BytesMut::zeroed(length_to_keep);
-            sample.copy_from_slice(&buf[0..length_to_keep]);
-            discarded_for_size_and_truncated.push(DiscardedLine {
-                original_size: line_bytes,
-                sample,
-                start_position: line_start_position,
-                end_position: *position,
-            });
-            pending_discard = Some(discarded_for_size_and_truncated.len() - 1);
+            let mut captured: BytesMut = BytesMut::zeroed(length_to_keep);
+            captured.copy_from_slice(&buf[0..length_to_keep]);
+            sample = Some(captured);
             discarding = true;
-        }
-
-        // Continuously update the active discarded line's size and positions
-        // to ensure accurate tracking across reader chunk boundaries.
-        if let Some(idx) = pending_discard {
-            let pending = &mut discarded_for_size_and_truncated[idx];
-            pending.original_size = line_bytes;
-            pending.start_position = line_start_position;
-            pending.end_position = *position;
         }
 
         if done {
@@ -242,6 +257,12 @@ pub async fn read_until_with_max_size<'a, R: AsyncBufRead + ?Sized + Unpin>(
                     discarded_for_size_and_truncated,
                 });
             } else {
+                discarded_for_size_and_truncated.push(DiscardedLine {
+                    original_size: line_bytes,
+                    sample: sample.take().unwrap_or_default(),
+                    start_position: line_start_position,
+                    end_position: *position,
+                });
                 buf.clear();
                 return Ok(ReadResult {
                     successfully_read: None,
@@ -249,10 +270,21 @@ pub async fn read_until_with_max_size<'a, R: AsyncBufRead + ?Sized + Unpin>(
                 });
             }
         } else if used == 0 && at_eof {
-            // Drop provisional oversized lines if we hit EOF before a delimiter.
-            // This prevents double-counting and caller spinning; bytes remain in `buf`.
-            if let Some(idx) = pending_discard.take() {
-                discarded_for_size_and_truncated.remove(idx);
+            if discarding {
+                // The delimiter still hasn't shown up. Persist the accumulated size,
+                // start position, and sample explicitly rather than relying on `buf`:
+                // once discarding, `buf` no longer grows, so on the next call its
+                // length would under-represent how much of the line has actually been
+                // consumed (losing bytes read between overflow detection and this EOF,
+                // and corrupting the start-position/size computed by the next call).
+                *pending_oversized = Some(PendingOversizedLine {
+                    start_position: line_start_position,
+                    accumulated_size: line_bytes,
+                    sample: sample.take().unwrap_or_default(),
+                });
+                // `buf`'s only purpose while discarding was to seed the sample above;
+                // it must not be surfaced as a raw line's content by the caller.
+                buf.clear();
             }
 
             // Return None to signal the caller to retry later.
@@ -273,7 +305,7 @@ mod test {
     use tokio::io::BufReader;
 
     use super::read_until_with_max_size;
-    use crate::buffer::DiscardedLine;
+    use crate::buffer::{DiscardedLine, PendingOversizedLine};
 
     /// Drives `read_until_with_max_size` until a valid line or EOF is reached,
     /// collecting any oversized-line records yielded along the way.
@@ -285,6 +317,7 @@ mod test {
         buf: &mut BytesMut,
         max_size: usize,
         retain_cap: usize,
+        pending_oversized: &mut Option<PendingOversizedLine>,
     ) -> (bool, Vec<DiscardedLine>) {
         let mut discarded = Vec::new();
         loop {
@@ -295,6 +328,7 @@ mod test {
                 buf,
                 max_size,
                 retain_cap,
+                pending_oversized,
             )
             .await
             .unwrap();
@@ -377,6 +411,9 @@ mod test {
 
         let mut position = 0;
         let mut buffer = BytesMut::with_capacity(max_size.get() as usize);
+        // Must persist across chunks, just like `position` and `buffer`: an oversized
+        // line can span more than one chunk before its delimiter (or EOF) is seen.
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
         // NOTE: The delimiter may be multiple bytes wide but for the purpose of
         // this model a single byte does well enough.
         let delimiter: [u8; 1] = [delim];
@@ -391,6 +428,7 @@ mod test {
                 &mut buffer,
                 max_size.get() as usize,
                 max_size.get() as usize,
+                &mut pending_oversized,
             )
             .await;
             let consumed = (position - position_before) as usize;
@@ -508,6 +546,7 @@ mod test {
         // Read each line and verify it matches expected
         for (i, expected_line) in expected_lines.iter().enumerate() {
             let mut buffer = BytesMut::new();
+            let mut pending_oversized: Option<PendingOversizedLine> = None;
             let result = read_until_with_max_size(
                 Box::pin(&mut reader),
                 &mut position,
@@ -515,6 +554,7 @@ mod test {
                 &mut buffer,
                 max_size,
                 max_size,
+                &mut pending_oversized,
             )
             .await
             .unwrap();
@@ -582,6 +622,7 @@ mod test {
         let mut reader = BufReader::new(cursor);
         let mut position: u64 = 0;
         let mut buf = BytesMut::new();
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
 
         let (read_line, discarded) = read_one_line(
             &mut reader,
@@ -590,6 +631,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await;
 
@@ -620,6 +662,7 @@ mod test {
         let mut reader = BufReader::new(cursor);
         let mut position: u64 = 0;
         let mut buf = BytesMut::new();
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
 
         // Call 1 resolves the first oversized line and nothing else.
         let first = read_until_with_max_size(
@@ -629,6 +672,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await
         .unwrap();
@@ -644,6 +688,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await
         .unwrap();
@@ -659,6 +704,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await
         .unwrap();
@@ -666,6 +712,81 @@ mod test {
         assert!(third.discarded_for_size_and_truncated.is_empty());
         assert_eq!(buf.as_ref(), b"ok");
         assert_eq!(position, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn oversized_line_completes_correctly_after_a_mid_call_fake_eof_retry() {
+        // Regression test: bytes consumed *within a single call*, after overflow was
+        // first detected but before that call ran out of currently-available data (a
+        // "fake EOF" -- the writer just hasn't produced the delimiter yet), used to be
+        // silently lost. `buf` freezes at the first-detected prefix once `discarding`
+        // flips on, so a retry that re-derives size/start from `buf.len()` would
+        // undercount the line and mis-derive its start offset. `PendingOversizedLine`
+        // must carry the accurate `accumulated_size`/`start_position` across the retry
+        // explicitly instead.
+        let max_size = 4;
+        let retain_cap = 4;
+
+        // First poll: 12 bytes of the line arrive, no delimiter yet. With a 4-byte
+        // reader buffer, `fill_buf` is driven three times within this one call:
+        //   1. "AAAA" -> buf grows to 4 bytes (not yet > max_size)
+        //   2. "BBBB" -> buf grows to 8 bytes (> max_size: overflow detected HERE;
+        //      buf freezes at this 8-byte prefix and `discarding` flips on)
+        //   3. "CCCC" -> consumed and counted, but NOT appended to the frozen `buf`
+        //   4. empty  -> fake EOF; must persist accumulated_size = 12, not buf.len() = 8
+        let chunk1 = b"AAAABBBBCCCC";
+        let mut position: u64 = 0;
+        let mut buf = BytesMut::new();
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
+
+        let mut reader1 = BufReader::with_capacity(4, Cursor::new(chunk1.to_vec()));
+        let first = read_until_with_max_size(
+            Box::pin(&mut reader1),
+            &mut position,
+            b"\n",
+            &mut buf,
+            max_size,
+            retain_cap,
+            &mut pending_oversized,
+        )
+        .await
+        .unwrap();
+        assert!(first.successfully_read.is_none());
+        assert!(
+            first.discarded_for_size_and_truncated.is_empty(),
+            "no record should be emitted until the line actually completes"
+        );
+        assert_eq!(position, chunk1.len() as u64);
+        assert!(
+            buf.is_empty(),
+            "buf must not surface the oversized prefix as a raw line"
+        );
+
+        // Second poll: the writer finishes the line.
+        let chunk2 = b"DD\n";
+        let mut reader2 = BufReader::with_capacity(4, Cursor::new(chunk2.to_vec()));
+        let second = read_until_with_max_size(
+            Box::pin(&mut reader2),
+            &mut position,
+            b"\n",
+            &mut buf,
+            max_size,
+            retain_cap,
+            &mut pending_oversized,
+        )
+        .await
+        .unwrap();
+
+        assert!(second.successfully_read.is_none());
+        assert_eq!(second.discarded_for_size_and_truncated.len(), 1);
+        let discarded = &second.discarded_for_size_and_truncated[0];
+        // The full line is "AAAABBBBCCCCDD" = 14 bytes; none of it may be lost from the count.
+        assert_eq!(discarded.original_size, 14);
+        assert_eq!(discarded.start_position, 0);
+        assert_eq!(discarded.end_position, (chunk1.len() + chunk2.len()) as u64);
+        // The sample is the prefix captured when overflow was first detected in call 1.
+        assert_eq!(&discarded.sample[..], b"AAAA");
+        assert!(pending_oversized.is_none());
     }
 
     #[tokio::test]
@@ -689,6 +810,7 @@ mod test {
         let mut reader = BufReader::with_capacity(8, cursor);
         let mut position: u64 = 0;
         let mut buf = BytesMut::new();
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
 
         let (read_line, discarded) = read_one_line(
             &mut reader,
@@ -697,6 +819,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await;
 
@@ -737,6 +860,7 @@ mod test {
         let mut reader = BufReader::with_capacity(8, cursor);
         let mut position: u64 = 0;
         let mut buf = BytesMut::new();
+        let mut pending_oversized: Option<PendingOversizedLine> = None;
 
         let (read_line, discarded) = read_one_line(
             &mut reader,
@@ -745,6 +869,7 @@ mod test {
             &mut buf,
             max_size,
             retain_cap,
+            &mut pending_oversized,
         )
         .await;
 

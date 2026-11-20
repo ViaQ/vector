@@ -18,7 +18,7 @@ use vector_common::constants::GZIP_MAGIC;
 
 use file_source_common::{
     AsyncFileInfo, FilePosition, PortableFileExt, ReadFrom,
-    buffer::{ReadResult, read_until_with_max_size},
+    buffer::{PendingOversizedLine, ReadResult, read_until_with_max_size},
 };
 
 /// How many bytes of an oversized line's content to retain, given the configured
@@ -80,6 +80,9 @@ pub struct FileWatcher {
     retain_cap: usize,
     line_delimiter: Bytes,
     buf: BytesMut,
+    /// Cross-call progress for an oversized line still awaiting its delimiter.
+    /// `Some` means `buf` is not a real undelimited line and must not be surfaced as one.
+    pending_oversized_line: Option<PendingOversizedLine>,
 }
 
 impl FileWatcher {
@@ -191,6 +194,7 @@ impl FileWatcher {
             retain_cap: retain_cap_for(max_line_bytes_action, max_line_bytes),
             line_delimiter,
             buf: BytesMut::new(),
+            pending_oversized_line: None,
         })
     }
 
@@ -262,6 +266,7 @@ impl FileWatcher {
             &mut self.buf,
             self.max_line_bytes,
             self.retain_cap,
+            &mut self.pending_oversized_line,
         )
         .await
         {
@@ -297,6 +302,15 @@ impl FileWatcher {
             }) => {
                 if !self.file_findable() {
                     self.set_dead();
+                    if self.pending_oversized_line.is_some() {
+                        // Not a real fragment; emitting it would bypass `max_line_bytes_action`.
+                        self.buf.clear();
+                        self.reached_eof = true;
+                        return Ok(RawLineResult {
+                            raw_line: None,
+                            discarded_for_size_and_truncated,
+                        });
+                    }
                     // File has been deleted, so return what we have in the buffer, even though it
                     // didn't end with a newline. This is not a perfect signal for when we should
                     // give up waiting for a newline, but it's decent.
