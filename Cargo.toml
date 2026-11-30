@@ -527,6 +527,14 @@ rustls-webpki = { path = "patch/rustls-webpki-0.102" }
 # patched `openssl` crate, and the transport uses reqwest's native-tls
 # (system OpenSSL) feature instead of rustls. See LOG-10744.
 google-cloud-auth = { path = "patch/google-cloud-auth" }
+# vrl 0.31.0 fork: the `http_request`/`dns_lookup`/`reverse_dns` VRL stdlib
+# functions (vrl's `enable_network_functions`, pulled in unconditionally by
+# the always-compiled `vector vrl` CLI subcommand) hardcode reqwest's
+# `rustls-tls-native-roots` feature, which pulls in ring (bundled,
+# FIPS-non-attested crypto). Switched to reqwest's `native-tls` feature
+# (system OpenSSL); no source changes, Cargo.toml feature selection only.
+# See LOG-10744.
+vrl = { path = "patch/vrl" }
 
 [features]
 ocp-logging = [
