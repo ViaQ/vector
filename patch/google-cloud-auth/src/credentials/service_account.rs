@@ -468,6 +468,12 @@ impl ServiceAccountKey {
             CredentialsError::new(false, "Failed to parse service account private key PEM", e)
         })?;
 
+        if key.id() != openssl::pkey::Id::RSA {
+            return Err(errors::non_retryable_from_str(
+                "Unable to choose RSA_PKCS1_SHA256 signing scheme as it is not supported by current signer",
+            ));
+        }
+
         Ok(Box::new(OpenSslRsaSigner { key }))
     }
 }
@@ -931,6 +937,35 @@ mod tests {
         assert!(result.is_err(), "{result:?}");
         let error_msg = result.unwrap_err().to_string();
         assert!(error_msg.contains("Failed to parse service account private key PEM"));
+        Ok(())
+    }
+
+    // Google service account keys are always RSA, but a PKCS8-wrapped,
+    // non-RSA key (EC, in this case) is otherwise well-formed and must be
+    // rejected with a clear error rather than failing later, opaquely, at
+    // sign time.
+    #[test]
+    fn signer_fails_cleanly_on_non_rsa_key() -> TestResult {
+        use openssl::ec::EcKey;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+
+        let group = openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+        let ec_key = EcKey::generate(&group)?;
+        let pkey = PKey::from_ec_key(ec_key)?;
+        let pem = pkey.private_key_to_pem_pkcs8()?;
+
+        let key = ServiceAccountKey {
+            private_key: String::from_utf8(pem)?,
+            ..Default::default()
+        };
+        let result = key.signer();
+        assert!(result.is_err(), "{result:?}");
+        let error_msg = result.unwrap_err().to_string();
+        assert!(
+            error_msg.contains("Unable to choose RSA_PKCS1_SHA256"),
+            "{error_msg}"
+        );
         Ok(())
     }
 
