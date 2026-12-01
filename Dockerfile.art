@@ -2,12 +2,16 @@ FROM registry.access.redhat.com/ubi9/ubi-minimal AS builder
 
 RUN INSTALL_PKGS=" \
       gcc-c++ \
+      gcc \
       git \
       make \
       unzip \
       openssl-devel \
-      llvm-toolset \
-      rust-toolset-1.95.0 \
+      llvm-libs-22.1.8-1.el9 \
+      llvm-22.1.8-1.el9 \
+      clang-libs-22.1.8-1.el9 \
+      clang-22.1.8-1.el9 \
+      rust-toolset-1.95 \
       crypto-policies-scripts \
       " && \
     microdnf install -y $INSTALL_PKGS && \
@@ -20,7 +24,24 @@ COPY . /opt/app-root/src
 WORKDIR /opt/app-root/src
 
 RUN scripts/environment/install-protoc.sh
-RUN make build-offline
+
+RUN export GIT_COMMIT=""; \
+    if [ -f .git/HEAD ]; then \
+      HEAD_CONTENT=$(cat .git/HEAD | tr -d '\n'); \
+      case "${HEAD_CONTENT}" in \
+        ref:*) \
+          REF_PATH="${HEAD_CONTENT#ref: }"; \
+          if [ -f ".git/${REF_PATH}" ]; then \
+            GIT_COMMIT=$(cut -c1-10 ".git/${REF_PATH}"); \
+          elif [ -f .git/packed-refs ]; then \
+            GIT_COMMIT=$(grep " ${REF_PATH}$" .git/packed-refs | cut -c1-10 || true); \
+          fi ;; \
+        *) \
+          GIT_COMMIT=$(echo "${HEAD_CONTENT}" | cut -c1-10) ;; \
+      esac; \
+      export GIT_COMMIT; \
+    fi && \
+    make build
 
 # Strip binary to reduce image size for DaemonSet deployment
 # Equivalent to Go's -ldflags '-s -w' for Rust binaries
@@ -54,5 +75,5 @@ LABEL \
         summary="Log collection agent for Red Hat Openshift Logging" \
         url="https://catalog.redhat.com/en/software/containers/openshift-logging/vector-rhel9/6447991f84aeefde2c9f2bcf" \
         vendor="Red Hat, Inc." \
-        version_minor="v0.54" \
-        version="v0.54.0"
+        version_minor="v0.58" \
+        version="v0.58.0"

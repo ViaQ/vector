@@ -21,7 +21,8 @@ RUN INSTALL_PKGS=" \
     ln -s /usr/bin/python3.11 /usr/bin/python
 
 ENV HOME=/root
-RUN curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain 1.95.0 -y
+ENV RUSTUP_HOME=$HOME/.rustup
+RUN curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain 1.95 -y
 ENV CARGO_HOME=$HOME/.cargo
 ENV PATH=$CARGO_HOME/bin:$PATH
 
@@ -32,15 +33,18 @@ COPY . /src
 RUN /src/scripts/environment/install-protoc.sh
 
 # Initialize git repository for build scripts that need git metadata
+# Remove minimal .git from build context first to avoid reinit issues
 RUN cd /src && \
+    rm -rf .git && \
     git init && \
     git config user.email "ci@redhat.com" && \
     git config user.name "CI" && \
     git add . && \
     git commit --no-verify -m "CI build"
 
-RUN mkdir -p $CARGO_HOME && chmod -R 777 /src $CARGO_HOME $HOME
-RUN mkdir -p ~/.cargo/bin && \
-    for plugin in nextest deny; do \
-        ln -s /src/thirdparty/cargo-${plugin}/cargo-${plugin}-linux-x86_64 ~/.cargo/bin/cargo-${plugin}; \
-	done
+RUN mkdir -p $CARGO_HOME/bin && \
+    curl -LsSf https://get.nexte.st/latest/linux-musl | tar zxf - -C $CARGO_HOME/bin && \
+    DENY_URL=$(curl -LsSf https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/latest \
+      | grep -o 'https://[^"]*x86_64-unknown-linux-musl\.tar\.gz' | head -n 1) && \
+    curl -LsSf "$DENY_URL" | tar zxf - --strip-components=1 -C $CARGO_HOME/bin --wildcards '*/cargo-deny' && \
+    chmod -R 777 $CARGO_HOME

@@ -61,5 +61,5 @@ ignore = [
 [bans]
 multiple-versions = "allow"
 deny = [
-    { name = "ring", wrappers = ["rustls", "sct", "rustls-webpki", "aws-config", "async-nats", "hickory-proto", "tokio-websockets"] },
+    { name = "ring", wrappers = ["rustls", "sct", "rustls-webpki", "aws-config"] },
 ]
