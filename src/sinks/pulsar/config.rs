@@ -307,6 +307,7 @@ impl PulsarSinkConfig {
                             .map_or(default_retry_options.keep_alive, |secs| {
                                 Duration::from_secs(secs)
                             }),
+                        connection_max_idle: default_retry_options.connection_max_idle,
                     }
                 });
 
@@ -334,7 +335,10 @@ impl PulsarSinkConfig {
             schema: None,
             batch_size: self.batch.max_events,
             batch_byte_size: self.batch.max_bytes,
+            batch_timeout: None,
             compression: None,
+            block_queue_if_full: false,
+            routing_policy: None,
         };
 
         match &self.compression {
